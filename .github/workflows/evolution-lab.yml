@@ -1,6 +1,9 @@
 name: Lume evolutionary laboratory
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/evolution-lab.yml', 'src/evolution/hosted-replay.js', 'test/hosted-replay.test.js']
   workflow_dispatch:
     inputs:
       generation:
@@ -30,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
-      - run: npm ci
+      - run: npm ci --onnxruntime-node-install-cuda=skip
       - id: generation
         run: echo "value=${{ inputs.generation || github.run_number }}" >> "$GITHUB_OUTPUT"
       - run: npm run evolution:founding
@@ -55,9 +58,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
-      - run: npm ci
+      - run: npm ci --onnxruntime-node-install-cuda=skip
       - run: node scripts/github-task-manifest.js "${{ matrix.family }}" > "manifest-${{ matrix.family }}.json"
-      - run: node -e 'const {compile}=require("./src/evolution/compiler"); console.log(JSON.stringify(compile(process.argv[1], process.env.LUME_GENERATION+":"+process.argv[1]),null,2))' "${{ matrix.family }}" > "candidate-${{ matrix.family }}.json"
+      - run: node -e 'const {compile}=require("./src/evolution/compiler"); const m=require("./manifest-"+process.argv[1]+".json"); console.log(JSON.stringify(compile(m.producer,m.seed),null,2))' "${{ matrix.family }}" > "candidate-${{ matrix.family }}.json"
       - uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ matrix.family }}-${{ github.run_id }}
@@ -66,16 +69,26 @@ jobs:
             candidate-${{ matrix.family }}.json
 
   replay-evaluate:
-    needs: experiment-populations
+    needs: [population-generate, experiment-populations]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
-      - run: npm ci
+      - run: npm ci --onnxruntime-node-install-cuda=skip
       - run: npm test
       - run: npm run check:repo
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/lume-candidates
+      - run: node src/evolution/hosted-replay.js "$RUNNER_TEMP/lume-candidates" "${{ needs['population-generate'].outputs.generation }}" "${{ github.run_id }}" "$RUNNER_TEMP/hosted-replay.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-replay-${{ github.run_id }}
+          path: ${{ runner.temp }}/hosted-replay.json
+          if-no-files-found: error
 
   adversarial-audit:
     needs: replay-evaluate
@@ -87,14 +100,14 @@ jobs:
       - run: test ! -e .env && test ! -d memory
 
   transfer-test:
-    needs: adversarial-audit
+    needs: [adversarial-audit, replay-evaluate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: node --test test/evolution.test.js
+      - run: node --test test/evolution.test.js test/hosted-replay.test.js
 
   candidate-build:
     needs: [population-generate, transfer-test]
@@ -175,4 +188,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: echo "Generation ${{ needs['population-generate'].outputs.generation }} completed hosted checks. Local promotion remains blocked pending private device evidence."
+      - name: Report actual stage results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node -e 'const n=JSON.parse(process.env.RESULTS); const entries=Object.entries(n); const complete=entries.every(([,v])=>v.result==="success"); const lines=["## Lume hosted lab", "Generation: "+(n["population-generate"].outputs.generation||"not generated"), ...entries.map(([k,v])=>k+": "+v.result), complete?"Hosted checks completed; promotion remains blocked pending private local evidence.":"Hosted checks incomplete; no promotion authorized."]; console.log(lines.join("\n")); require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY,lines.join("\n")+"\n");'
