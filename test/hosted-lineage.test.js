@@ -22,3 +22,21 @@ test("model comparisons reject inconsistent order choices",async()=>{
  answers=["A","A"];
  assert.equal((await compare(async()=>answers.shift(),null,{mutation:{}})).preference,"inconclusive");
 });
+
+test("legacy replay bootstraps a verified incumbent and prevents generation rollback",()=>{
+ const fs=require("node:fs"),os=require("node:os"),path=require("node:path");
+ const {loadPrevious}=require("../src/evolution/hosted-lineage");
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),"lume-lineage-"));
+ try{
+  const first=generate("snake",136,"old",{incumbents:{}});
+  fs.writeFileSync(path.join(dir,"hosted-replay.json"),JSON.stringify(seal({kind:"hosted_deterministic_proxy",generation:136,run_id:"old",rows:[{family:"snake",shortlist:true,candidate_id:first.manifest.id,candidate_digest:first.candidate.digest}]})));
+  const state=loadPrevious(dir,137);
+  assert.deepEqual(state.incumbents.snake.candidate,first.candidate);
+  assert.throws(()=>loadPrevious(dir,136),/generation must advance/);
+  const ledger=seal({kind:"hosted_experimental_lineage",generation:137,run_id:"new",model:null,incumbents:state.incumbents});
+  fs.writeFileSync(path.join(dir,"hosted-lineage.json"),JSON.stringify(ledger));
+  assert.deepEqual(loadPrevious(dir,138).incumbents,state.incumbents);
+  fs.writeFileSync(path.join(dir,"hosted-lineage.json"),JSON.stringify({...ledger,generation:99}));
+  assert.throws(()=>loadPrevious(dir,138),/lineage integrity/);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});

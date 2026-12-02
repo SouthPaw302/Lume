@@ -7,7 +7,7 @@ const {evaluate,families}=require("../src/evolution/hosted-replay");
 test("hosted replay checks actual candidates and rejects tampering",()=>{
   for(const family of families){
     const seed="generation-2:"+family;
-    const manifest=experimentManifest({id:"g2-"+family+"-123",producer:family,seed,generation:2,mutation_grammar:family+"/v1",predicted_consequence:"test",expires_at:"2027-01-01",change_class:"skill",builder_role:"builder",evaluator_role:"evaluator"});
+    const manifest=experimentManifest({id:"g2-"+family+"-123",producer:family,seed,generation:2,parent_lineage:["founding-generation"],mutation_grammar:family+"/v1",predicted_consequence:"test",expires_at:"2027-01-01",change_class:"skill",builder_role:"builder",evaluator_role:"evaluator"});
     const candidate=compile(family,seed);
     const row=evaluate(manifest,candidate,family,2,"123");
     assert.equal(row.evidence.deterministic_metrics.evidence_kind,"deterministic_transfer_proxy");
