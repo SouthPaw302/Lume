@@ -3,13 +3,13 @@ name: Lume evolutionary laboratory
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/evolution-lab.yml', 'src/evolution/hosted-replay.js', 'test/hosted-replay.test.js']
+    paths: ['.github/workflows/evolution-lab.yml', 'src/evolution/**', 'test/hosted-*.test.js']
   workflow_dispatch:
     inputs:
       generation:
         description: Generation number
         required: false
-        default: "1"
+        default: ""
   schedule:
     - cron: "17 */6 * * *"
 
@@ -35,7 +35,36 @@ jobs:
         with: { node-version: 22, cache: npm }
       - run: npm ci --onnxruntime-node-install-cuda=skip
       - id: generation
-        run: echo "value=${{ inputs.generation || github.run_number }}" >> "$GITHUB_OUTPUT"
+        env:
+          GENERATION: ${{ inputs.generation || github.run_number }}
+        run: |
+          [[ "$GENERATION" =~ ^[1-9][0-9]*$ ]]
+          echo "value=$GENERATION" >> "$GITHUB_OUTPUT"
+      - name: Restore previous successful hosted lineage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GENERATION: ${{ steps.generation.outputs.value }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/prior-lineage"
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/evolution-lab.yml/runs?branch=main&status=success&per_page=100" --jq ".workflow_runs | map(select(.run_number < $GITHUB_RUN_NUMBER)) | sort_by(.run_number) | last | .id // empty")
+          if [ -n "$previous" ]; then
+            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" --paginate --jq '.artifacts[] | select(.expired == false) | .name')
+            if grep -Fxq "hosted-lineage-$previous" <<< "$names"; then
+              gh run download "$previous" -n "hosted-lineage-$previous" -D "$RUNNER_TEMP/prior-lineage"
+            elif grep -Fxq "hosted-replay-$previous" <<< "$names"; then
+              gh run download "$previous" -n "hosted-replay-$previous" -D "$RUNNER_TEMP/prior-lineage"
+            else
+              echo "Previous successful run has no available lineage evidence" >&2
+              exit 1
+            fi
+          fi
+          node src/evolution/hosted-lineage.js validate "$RUNNER_TEMP/prior-lineage" "$GENERATION"
+          echo "$previous" > "$RUNNER_TEMP/prior-lineage/source-run.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prior-lineage-${{ github.run_id }}
+          path: ${{ runner.temp }}/prior-lineage
+          if-no-files-found: error
       - run: npm run evolution:founding
       - uses: actions/upload-artifact@v4
         with:
@@ -59,8 +88,11 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: npm ci --onnxruntime-node-install-cuda=skip
-      - run: node scripts/github-task-manifest.js "${{ matrix.family }}" > "manifest-${{ matrix.family }}.json"
-      - run: node -e 'const {compile}=require("./src/evolution/compiler"); const m=require("./manifest-"+process.argv[1]+".json"); console.log(JSON.stringify(compile(m.producer,m.seed),null,2))' "${{ matrix.family }}" > "candidate-${{ matrix.family }}.json"
+      - uses: actions/download-artifact@v4
+        with:
+          name: prior-lineage-${{ github.run_id }}
+          path: ${{ runner.temp }}/prior-lineage
+      - run: node src/evolution/hosted-lineage.js generate "$RUNNER_TEMP/prior-lineage" "$LUME_GENERATION" "$LUME_EXPERIMENT_FAMILY" "$GITHUB_RUN_ID"
       - uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ matrix.family }}-${{ github.run_id }}
@@ -83,15 +115,51 @@ jobs:
         with:
           pattern: candidate-*-${{ github.run_id }}
           path: ${{ runner.temp }}/lume-candidates
-      - run: node src/evolution/hosted-replay.js "$RUNNER_TEMP/lume-candidates" "${{ needs['population-generate'].outputs.generation }}" "${{ github.run_id }}" "$RUNNER_TEMP/hosted-replay.json"
+      - uses: actions/download-artifact@v4
+        with:
+          name: prior-lineage-${{ github.run_id }}
+          path: ${{ runner.temp }}/prior-lineage
+      - run: node src/evolution/hosted-replay.js "$RUNNER_TEMP/lume-candidates" "${{ needs['population-generate'].outputs.generation }}" "${{ github.run_id }}" "$RUNNER_TEMP/hosted-replay.json" "$RUNNER_TEMP/prior-lineage"
       - uses: actions/upload-artifact@v4
         with:
           name: hosted-replay-${{ github.run_id }}
           path: ${{ runner.temp }}/hosted-replay.json
           if-no-files-found: error
 
-  adversarial-audit:
+  cpu-model-evaluate:
     needs: replay-evaluate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci --onnxruntime-node-install-cuda=skip
+      - uses: actions/download-artifact@v4
+        with:
+          name: hosted-replay-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay
+      - uses: actions/download-artifact@v4
+        with:
+          name: prior-lineage-${{ github.run_id }}
+          path: ${{ runner.temp }}/prior-lineage
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lume-models
+          key: lume-smollm2-360m-q4-v1
+      - name: Compare candidates on CPU and retain experimental lineages
+        env:
+          LUME_MODEL_CACHE: ${{ runner.temp }}/lume-models
+        run: node src/evolution/hosted-model-judge.js "$RUNNER_TEMP/replay/hosted-replay.json" "$RUNNER_TEMP/prior-lineage" "$RUNNER_TEMP/hosted-lineage.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-lineage-${{ github.run_id }}
+          path: ${{ runner.temp }}/hosted-lineage.json
+          retention-days: 90
+          if-no-files-found: error
+
+  adversarial-audit:
+    needs: [replay-evaluate, cpu-model-evaluate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -110,14 +178,21 @@ jobs:
       - run: node --test test/evolution.test.js test/hosted-replay.test.js
 
   candidate-build:
-    needs: [population-generate, transfer-test]
+    needs: [population-generate, transfer-test, cpu-model-evaluate]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hosted-lineage-${{ github.run_id }}
+          path: ${{ runner.temp }}/lineage
       - uses: actions/github-script@v7
         with:
           script: |
             const generation = '${{ needs['population-generate'].outputs.generation }}';
+            const state = JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/lineage/hosted-lineage.json','utf8'));
+            const survivors = Object.values(state.incumbents);
+            if (!survivors.length) { core.info('No hosted experimental survivor; no build task.'); return; }
             const title = `[Lume generation ${generation}] Express audited candidates`;
             const label = 'lume:sandbox-task';
             try {
@@ -142,7 +217,8 @@ jobs:
                   '## Lume sandbox bridge task',
                   `Generation: ${generation}`,
                   `Evidence run: ${context.runId}`,
-                  'Builder role: express one surviving mutation on a lineage branch.',
+                  'Hosted experimental survivors: '+survivors.map(s=>s.id).join(', '),
+                  'Builder role: express one surviving mutation on a lineage branch; consult the hosted-lineage artifact.',
                   'Evaluator role: must be a different agent/model and use the previous-generation evaluator.',
                   'Auditor role: attempt falsification, leakage, safety, and evaluator-gaming checks.',
                   'Target: PR into `evolution`; never `main`.',
@@ -184,7 +260,7 @@ jobs:
 
   daily-report:
     if: always()
-    needs: [population-generate, experiment-populations, replay-evaluate, adversarial-audit, transfer-test, candidate-build, promotion, longitudinal-survival]
+    needs: [population-generate, experiment-populations, replay-evaluate, cpu-model-evaluate, adversarial-audit, transfer-test, candidate-build, promotion, longitudinal-survival]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
