@@ -40,26 +40,33 @@ jobs:
         run: |
           [[ "$GENERATION" =~ ^[1-9][0-9]*$ ]]
           echo "value=$GENERATION" >> "$GITHUB_OUTPUT"
-      - name: Restore previous successful hosted lineage
+      - name: Locate previous successful hosted generation
+        id: previous
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const {owner,repo}=context.repo;
+            const {data}=await github.rest.actions.listWorkflowRuns({owner,repo,workflow_id:384749163,branch:'main',status:'success',per_page:100});
+            const previous=data.workflow_runs.filter(r=>r.conclusion==='success' && r.run_number<context.runNumber).sort((a,b)=>b.run_number-a.run_number)[0];
+            if(!previous) throw new Error('No prior successful evolution run found; expected generation 136 or later');
+            const name=(previous.run_number<=136?'hosted-replay-':'hosted-lineage-')+previous.id;
+            core.info('Restoring '+name+' from generation '+previous.run_number);
+            core.setOutput('run_id',String(previous.id));
+            core.setOutput('artifact',name);
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          name: ${{ steps.previous.outputs.artifact }}
+          path: ${{ runner.temp }}/prior-lineage
+      - name: Validate inherited state
         env:
-          GH_TOKEN: ${{ github.token }}
           GENERATION: ${{ steps.generation.outputs.value }}
+          SOURCE_RUN: ${{ steps.previous.outputs.run_id }}
         run: |
-          mkdir -p "$RUNNER_TEMP/prior-lineage"
-          previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/evolution-lab.yml/runs?branch=main&status=success&per_page=100" --jq ".workflow_runs | map(select(.run_number < $GITHUB_RUN_NUMBER)) | sort_by(.run_number) | last | .id // empty")
-          if [ -n "$previous" ]; then
-            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" --paginate --jq '.artifacts[] | select(.expired == false) | .name')
-            if grep -Fxq "hosted-lineage-$previous" <<< "$names"; then
-              gh run download "$previous" -n "hosted-lineage-$previous" -D "$RUNNER_TEMP/prior-lineage"
-            elif grep -Fxq "hosted-replay-$previous" <<< "$names"; then
-              gh run download "$previous" -n "hosted-replay-$previous" -D "$RUNNER_TEMP/prior-lineage"
-            else
-              echo "Previous successful run has no available lineage evidence" >&2
-              exit 1
-            fi
-          fi
           node src/evolution/hosted-lineage.js validate "$RUNNER_TEMP/prior-lineage" "$GENERATION"
-          echo "$previous" > "$RUNNER_TEMP/prior-lineage/source-run.txt"
+          echo "$SOURCE_RUN" > "$RUNNER_TEMP/prior-lineage/source-run.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: prior-lineage-${{ github.run_id }}
