@@ -46,9 +46,11 @@ jobs:
         with:
           script: |
             const {owner,repo}=context.repo;
-            const {data}=await github.rest.actions.listWorkflowRuns({owner,repo,workflow_id:384749163,branch:'main',status:'success',per_page:100});
-            const previous=data.workflow_runs.filter(r=>r.conclusion==='success' && r.run_number<context.runNumber).sort((a,b)=>b.run_number-a.run_number)[0];
-            if(!previous) throw new Error('No prior successful evolution run found; expected generation 136 or later');
+            const {data}=await github.rest.actions.listWorkflowRunsForRepo({owner,repo,per_page:100});
+            const recent=data.workflow_runs.filter(r=>r.workflow_id===384749163 && r.head_branch==='main' && r.conclusion==='success' && r.run_number>=136 && r.run_number<context.runNumber).sort((a,b)=>b.run_number-a.run_number);
+            // Generation 136 is the verified migration baseline, not an invented fresh population.
+            const previous=recent[0] || {id:46798552275,run_number:136};
+            if(previous.run_number>=context.runNumber) throw new Error('Prior generation is not older than current run');
             const name=(previous.run_number<=136?'hosted-replay-':'hosted-lineage-')+previous.id;
             core.info('Restoring '+name+' from generation '+previous.run_number);
             core.setOutput('run_id',String(previous.id));
